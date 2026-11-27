@@ -66,8 +66,8 @@ Iniciar sesión y obtener tokens.
 **Response:** `200 OK`
 ```json
 {
-  "accessToken": "yourKeyBrouOiJIUzI1NiIs...",
-  "refreshToken": "yourKeyBrouOiJIUzI1NiIs...",
+  "accessToken": "yourKeyBrou",
+  "refreshToken": "yourKeyBrou",
   "expiresIn": 900,
   "user": {
     "id": "uuid",
@@ -110,14 +110,14 @@ Obtener nuevo access token.
 **Request Body:**
 ```json
 {
-  "refreshToken": "yourKeyBrouOiJIUzI1NiIs..."
+  "refreshToken": "yourKeyBrou"
 }
 ```
 
 **Response:** `200 OK`
 ```json
 {
-  "accessToken": "yourKeyBrouOiJIUzI1NiIs...",
+  "accessToken": "yourKeyBrou",
   "expiresIn": 900
 }
 ```

@@ -38,8 +38,8 @@ cp .env.example .env
 Editar `.env` con tus credenciales de Supabase:
 ```env
 VITE_SUPABASE_URL=https://your-project-hash.supabase.co
-VITE_SUPABASE_ANON_KEY=yourKeyBrouOiJIUzI1NiIs...
-SUPABASE_SERVICE_ROLE_KEY=yourKeyBrouOiJIUzI1NiIs...
+VITE_SUPABASE_ANON_KEY=yourKeyBrou
+SUPABASE_SERVICE_ROLE_KEY=yourKeyBrou
 JWT_SECRET=cambiar-esto-en-produccion
 ```
 

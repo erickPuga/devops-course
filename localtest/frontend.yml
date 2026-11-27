@@ -1,0 +1,67 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: recipe-frontend-deployment
+  labels:
+    app: recipe-frontend
+    tier: web
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: recipe-frontend
+  template:
+    metadata:
+      labels:
+        app: recipe-frontend
+        tier: web
+    spec:
+      containers:
+      - name: frontend
+        image: app-frontend:dev
+        imagePullPolicy: Never
+        ports:
+        - containerPort: 3000
+          name: http
+        env:
+        - name: VITE_API_URL
+          value: "/api"
+        resources:
+          requests:
+            cpu: "100m"
+            memory: "256Mi"
+          limits:
+            cpu: "500m"
+            memory: "1Gi"
+        livenessProbe:
+          httpGet:
+            path: /
+            port: 3000
+          initialDelaySeconds: 15
+          periodSeconds: 10
+          timeoutSeconds: 5
+          failureThreshold: 3
+        readinessProbe:
+          httpGet:
+            path: /
+            port: 3000
+          initialDelaySeconds: 10
+          periodSeconds: 5
+          timeoutSeconds: 3
+          failureThreshold: 2
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: recipe-frontend-service
+  labels:
+    app: recipe-frontend
+spec:
+  type: ClusterIP
+  selector:
+    app: recipe-frontend
+  ports:
+    - protocol: TCP
+      port: 3000 
+      targetPort: 3000
+      name: http
