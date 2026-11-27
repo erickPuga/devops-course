@@ -38,10 +38,10 @@ jobs:
               - '.github/workflows/**'
 
   # ==========================================
-  # JOB 1: VALIDAR CÓDIGO (Lint + Test)
+  # JOB 1A: VALIDAR CÓDIGO BACKEND (Lint + Test)
   # ==========================================
-  validate:
-    name: Validar Código
+  validate-backend:
+    name: Validar Backend
     runs-on: ubuntu-latest
     needs: changes
     # Solo se ejecuta si hay cambios en el backend o si fue disparado manualmente
@@ -52,20 +52,21 @@ jobs:
       - name: Checkout código
         uses: actions/checkout@v4
         with:
-          fetch-depth: 0  # Necesario para algunos análisis
+          fetch-depth: 0
       
       # Paso 2: Configurar Node.js
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: '20'
-          cache: 'npm'  # Cachea node_modules para speedup
+          cache: 'npm'
+          cache-dependency-path: 'app/backend/package-lock.json'
       
       # Paso 3: Instalar dependencias
       - name: Instalar dependencias
         run: |
           cd app/backend
-          npm ci  # ci = "clean install" (más determinístico que npm install)
+          npm ci
       
       # Paso 4: ESLint - Verificar código limpio
       - name: Lint (ESLint)
@@ -78,22 +79,53 @@ jobs:
         run: |
           cd app/backend
           npm run test
-      
-      # Paso 6: Gitleaks - Detectar secrets
-      # - name: Secret Detection (Gitleaks)
-      #   uses: gitleaks/gitleaks-action@v2
-      #   env:
-      #     GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # ==========================================
+  # JOB 1B: VALIDAR CÓDIGO FRONTEND (Build & Typecheck)
+  # ==========================================
+  validate-frontend:
+    name: Validar Frontend
+    runs-on: ubuntu-latest
+    needs: changes
+    # Solo se ejecuta si hay cambios en el frontend o si fue disparado manualmente
+    if: needs.changes.outputs.frontend == 'true' || github.event_name == 'workflow_dispatch'
+
+    steps:
+      - name: Checkout código
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: 'app/frontend/package.json'
+
+      - name: Instalar dependencias
+        run: |
+          cd app/frontend
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
+
+      - name: Validar compilación y tipos (tsc & vite build)
+        run: |
+          cd app/frontend
+          npm run build
   
   # ==========================================
-  # JOB 2: CONSTRUIR Y PUSHEAR IMAGEN
+  # JOB 2A: CONSTRUIR Y PUSHEAR IMAGEN BACKEND
   # ==========================================
-  build-and-push:
-    name: Build & Push Docker Image
+  build-and-push-backend:
+    name: Build & Push Backend
     runs-on: ubuntu-latest
     environment: dev
-    needs: [changes, validate]
-    # Solo corre si validate pasó exitosamente y hubo cambios en el backend (o manual)
+    needs: [changes, validate-backend]
+    # Solo corre si validate-backend pasó exitosamente y hubo cambios en backend (o manual)
     if: |
       (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') &&
       (needs.changes.outputs.backend == 'true' || github.event_name == 'workflow_dispatch')
@@ -103,27 +135,23 @@ jobs:
       image_name: ${{ vars.DOCKER_HUB_USERNAME }}/recipe-backend
 
     permissions:
-      contents: read         # Para leer el código
-      security-events: write # Para que Trivy/Gitleaks puedan subir resultados
+      contents: read
+      security-events: write
       packages: write
     
     steps:
-      # Paso 1: Descargar código
       - name: Checkout código
         uses: actions/checkout@v4
       
-      # Paso 2: Configurar acceso a Docker Hub
       - name: Login a Docker Hub
         uses: docker/login-action@v3
         with:
           username: ${{ vars.DOCKER_HUB_USERNAME }}
           password: ${{ secrets.DOCKER_HUB_TOKEN }}
       
-      # Paso 3: Setup Docker Buildx (para builds optimizados)
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
       
-      # Paso 4: Obtener versión (SemVer tagging)
       - name: Get version
         id: version
         run: |
@@ -131,41 +159,36 @@ jobs:
           echo "version=$VERSION" >> $GITHUB_OUTPUT
           echo "image_tag=recipe-backend:v${VERSION}" >> $GITHUB_OUTPUT
       
-      # Paso 5: Build Docker image
       - name: Build Docker image
         uses: docker/build-push-action@v5
         with:
           context: ./app/backend
           dockerfile: ./Dockerfile
-          push: false  # No pushear aún, primero escanear
+          push: false
           tags: ${{ steps.version.outputs.image_tag }}
-          outputs: type=docker,dest=/tmp/image.tar
+          outputs: type=docker,dest=/tmp/backend-image.tar
       
-      # Paso 6: Escanear vulnerabilidades (Trivy)
       - name: Scan image with Trivy
         uses: aquasecurity/trivy-action@master
         with:
-          input: '/tmp/image.tar'
+          input: '/tmp/backend-image.tar'
           format: 'sarif'
-          output: 'trivy-results.sarif'
+          output: 'trivy-backend-results.sarif'
           severity: 'CRITICAL,HIGH'
       
-      # Paso 7: Upload reporte de Trivy
       - name: Upload Trivy results to GitHub Security
         uses: github/codeql-action/upload-sarif@v3
         if: always()
         with:
-          sarif_file: 'trivy-results.sarif'
+          sarif_file: 'trivy-backend-results.sarif'
       
-      # Paso 8: Fallar si hay CRITICAL vulnerabilities
       - name: Check Trivy results
         run: |
-          if grep -q '"ruleId": "CRITICAL' trivy-results.sarif; then
-            echo "❌ CRITICAL vulnerabilities encontradas!"
+          if grep -q '"ruleId": "CRITICAL' trivy-backend-results.sarif; then
+            echo "❌ CRITICAL vulnerabilities encontradas en Backend!"
             exit 1
           fi
       
-      # Paso 9: Push image a Docker Hub
       - name: Push Docker image
         uses: docker/build-push-action@v5
         with:
@@ -176,12 +199,99 @@ jobs:
             ${{ vars.DOCKER_HUB_USERNAME }}/recipe-backend:v${{ steps.version.outputs.version }}
             ${{ vars.DOCKER_HUB_USERNAME }}/recipe-backend:latest
       
-      # Paso 10: Notificación de éxito
       - name: Success notification
         if: success()
         run: |
-          echo "✅ CI Pipeline completado exitosamente!"
+          echo "✅ Backend compilado y pusheado exitosamente!"
           echo "📦 Imagen: ${{ vars.DOCKER_HUB_USERNAME }}/recipe-backend:v${{ steps.version.outputs.version }}"
+
+  # ==========================================
+  # JOB 2B: CONSTRUIR Y PUSHEAR IMAGEN FRONTEND
+  # ==========================================
+  build-and-push-frontend:
+    name: Build & Push Frontend
+    runs-on: ubuntu-latest
+    environment: dev
+    needs: [changes, validate-frontend]
+    # Solo corre si validate-frontend pasó exitosamente y hubo cambios en frontend (o manual)
+    if: |
+      (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') &&
+      (needs.changes.outputs.frontend == 'true' || github.event_name == 'workflow_dispatch')
+
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      image_name: ${{ vars.DOCKER_HUB_USERNAME }}/recipe-frontend
+
+    permissions:
+      contents: read
+      security-events: write
+      packages: write
+
+    steps:
+      - name: Checkout código
+        uses: actions/checkout@v4
+
+      - name: Login a Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ vars.DOCKER_HUB_USERNAME }}
+          password: ${{ secrets.DOCKER_HUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Get version
+        id: version
+        run: |
+          VERSION=$(cat app/frontend/package.json | grep '"version"' | head -1 | awk -F: '{ print $2 }' | sed 's/[",]//g' | xargs)
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+          echo "image_tag=recipe-frontend:v${VERSION}" >> $GITHUB_OUTPUT
+
+      - name: Build Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./app/frontend
+          dockerfile: ./Dockerfile
+          push: false
+          tags: ${{ steps.version.outputs.image_tag }}
+          outputs: type=docker,dest=/tmp/frontend-image.tar
+
+      - name: Scan image with Trivy
+        uses: aquasecurity/trivy-action@master
+        with:
+          input: '/tmp/frontend-image.tar'
+          format: 'sarif'
+          output: 'trivy-frontend-results.sarif'
+          severity: 'CRITICAL,HIGH'
+
+      - name: Upload Trivy results to GitHub Security
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: 'trivy-frontend-results.sarif'
+
+      - name: Check Trivy results
+        run: |
+          if grep -q '"ruleId": "CRITICAL' trivy-frontend-results.sarif; then
+            echo "❌ CRITICAL vulnerabilities encontradas en Frontend!"
+            exit 1
+          fi
+
+      - name: Push Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./app/frontend
+          dockerfile: ./Dockerfile
+          push: true
+          tags: |
+            ${{ vars.DOCKER_HUB_USERNAME }}/recipe-frontend:v${{ steps.version.outputs.version }}
+            ${{ vars.DOCKER_HUB_USERNAME }}/recipe-frontend:latest
+
+      - name: Success notification
+        if: success()
+        run: |
+          echo "✅ Frontend compilado y pusheado exitosamente!"
+          echo "📦 Imagen: ${{ vars.DOCKER_HUB_USERNAME }}/recipe-frontend:v${{ steps.version.outputs.version }}"
 
   # ==========================================
   # JOB 3: DEPLOY A KIND (Usando Self-Hosted Runner)
@@ -190,20 +300,22 @@ jobs:
     name: Deploy to Local Kind Cluster
     runs-on: self-hosted  # Corre en el runner local
     environment: dev
-    needs: [changes, validate, build-and-push]
+    needs: [changes, validate-backend, build-and-push-backend, validate-frontend, build-and-push-frontend]
     # Se ejecuta si:
-    # 1. No hubo fallos ni cancelaciones en jobs previos.
-    # 2. Y además se cumple al menos una de estas condiciones:
-    #    a) build-and-push fue exitoso (hubo cambio en backend).
-    #    b) Hubo cambios en manifiestos de k8s/**.
-    #    c) Hubo cambios en workflows (.github/workflows/**).
-    #    d) Fue disparado manualmente (workflow_dispatch).
+    # 1. No hubo fallos ni cancelaciones en jobs requeridos.
+    # 2. Y al menos una condición de despliegue se cumple:
+    #    a) build-and-push-backend fue exitoso.
+    #    b) build-and-push-frontend fue exitoso.
+    #    c) Hubo cambios en manifiestos de k8s/**.
+    #    d) Hubo cambios en workflows (.github/workflows/**).
+    #    e) Fue disparado manualmente (workflow_dispatch).
     if: |
       always() &&
       !contains(needs.*.result, 'failure') &&
       !contains(needs.*.result, 'cancelled') &&
       (
-        needs.build-and-push.result == 'success' ||
+        needs.build-and-push-backend.result == 'success' ||
+        needs.build-and-push-frontend.result == 'success' ||
         needs.changes.outputs.k8s == 'true' ||
         needs.changes.outputs.workflows == 'true' ||
         github.event_name == 'workflow_dispatch'
@@ -219,42 +331,48 @@ jobs:
           username: ${{ vars.DOCKER_HUB_USERNAME }}
           password: ${{ secrets.DOCKER_HUB_TOKEN }}
 
-      # Paso para determinar la versión de la imagen a desplegar:
-      # Si build-and-push corrió, usa su output. Si fue omitido (solo cambio en k8s/workflows),
-      # toma la versión del package.json actual del backend.
-      - name: Determinar imagen a desplegar
+      # Paso para determinar las versiones de las imágenes a desplegar
+      - name: Determinar imágenes a desplegar
         id: image-info
         run: |
-          if [ -n "${{ needs.build-and-push.outputs.version }}" ]; then
-            VERSION="${{ needs.build-and-push.outputs.version }}"
+          # Backend Version
+          if [ -n "${{ needs.build-and-push-backend.outputs.version }}" ]; then
+            BACKEND_VERSION="${{ needs.build-and-push-backend.outputs.version }}"
           else
-            VERSION=$(cat app/backend/package.json | grep '"version"' | head -1 | awk -F: '{ print $2 }' | sed 's/[",]//g' | xargs)
+            BACKEND_VERSION=$(cat app/backend/package.json | grep '"version"' | head -1 | awk -F: '{ print $2 }' | sed 's/[",]//g' | xargs)
           fi
-          IMAGE_NAME="${{ vars.DOCKER_HUB_USERNAME }}/recipe-backend"
-          IMAGE_TAG="${IMAGE_NAME}:v${VERSION}"
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
-          echo "image_name=$IMAGE_NAME" >> $GITHUB_OUTPUT
-          echo "image_tag=$IMAGE_TAG" >> $GITHUB_OUTPUT
-          echo "📦 Imagen a desplegar: $IMAGE_TAG"
+          BACKEND_TAG="${{ vars.DOCKER_HUB_USERNAME }}/recipe-backend:v${BACKEND_VERSION}"
+          echo "backend_tag=$BACKEND_TAG" >> $GITHUB_OUTPUT
+          echo "📦 Backend: $BACKEND_TAG"
 
-      - name: Pull Latest Image & Load into Kind
+          # Frontend Version
+          if [ -n "${{ needs.build-and-push-frontend.outputs.version }}" ]; then
+            FRONTEND_VERSION="${{ needs.build-and-push-frontend.outputs.version }}"
+          else
+            FRONTEND_VERSION=$(cat app/frontend/package.json | grep '"version"' | head -1 | awk -F: '{ print $2 }' | sed 's/[",]//g' | xargs)
+          fi
+          FRONTEND_TAG="${{ vars.DOCKER_HUB_USERNAME }}/recipe-frontend:v${FRONTEND_VERSION}"
+          echo "frontend_tag=$FRONTEND_TAG" >> $GITHUB_OUTPUT
+          echo "📦 Frontend: $FRONTEND_TAG"
+
+      - name: Pull Latest Images & Load into Kind
         run: |
-          IMAGE_TAG="${{ steps.image-info.outputs.image_tag }}"
-          
-          echo "Pulling image: $IMAGE_TAG"
-          docker pull $IMAGE_TAG
-          
-          echo "Loading image into kind cluster..."
-          kind load docker-image $IMAGE_TAG --name erick-dev-k8s
+          # Pull & Load Backend
+          BACKEND_TAG="${{ steps.image-info.outputs.backend_tag }}"
+          echo "Pulling backend image: $BACKEND_TAG"
+          docker pull $BACKEND_TAG || true
+          kind load docker-image $BACKEND_TAG --name erick-dev-k8s || true
+
+          # Pull & Load Frontend
+          FRONTEND_TAG="${{ steps.image-info.outputs.frontend_tag }}"
+          echo "Pulling frontend image: $FRONTEND_TAG"
+          docker pull $FRONTEND_TAG || true
+          kind load docker-image $FRONTEND_TAG --name erick-dev-k8s || true
 
       - name: Create Kubernetes Secret from GitHub Secrets
         run: |
           echo "Creando o actualizando el secret de Supabase en el clúster..."
-          
-          # Borramos el secret si ya existe para asegurarnos de actualizarlo con los últimos valores
           kubectl delete secret supabase-secret --ignore-not-found=true
-          
-          # Creamos el secret en caliente usando los secrets de GitHub Actions
           kubectl create secret generic supabase-secret \
             --from-literal=VITE_SUPABASE_URL="${{ secrets.VITE_SUPABASE_URL }}" \
             --from-literal=VITE_SUPABASE_ANON_KEY="${{ secrets.VITE_SUPABASE_ANON_KEY }}" \
@@ -263,33 +381,33 @@ jobs:
 
       - name: Apply Kubernetes Manifests & Rollout
         run: |
-          # Asegura que apunta al clúster correcto
           kubectl cluster-info
-          
-          # Aplica los manifiestos (Deployment y Service)
           kubectl apply -f k8s/
           
-          # Actualiza la imagen del deployment usando la versión exacta determinada
-          kubectl set image deployment/recipe-backend-deployment backend=${{ steps.image-info.outputs.image_tag }}
-          
-          # Espera a que el rollout sea exitoso
+          # Actualizar Backend
+          kubectl set image deployment/recipe-backend-deployment backend=${{ steps.image-info.outputs.backend_tag }}
           kubectl rollout status deployment/recipe-backend-deployment
+
+          # Actualizar Frontend (si el deployment existe en el clúster)
+          if kubectl get deployment recipe-frontend-deployment >/dev/null 2>&1; then
+            kubectl set image deployment/recipe-frontend-deployment frontend=${{ steps.image-info.outputs.frontend_tag }}
+            kubectl rollout status deployment/recipe-frontend-deployment
+          fi
 
       - name: Run E2E Integration Tests with Port-Forward
         run: |
-          # 1. Iniciar port-forward en segundo plano hacia el puerto 3001
+          # 1. Iniciar port-forward en segundo plano hacia el backend
           echo "Iniciando port-forward a service/recipe-backend-service (3001:3001)..."
           kubectl port-forward service/recipe-backend-service 3001:3001 > /tmp/port-forward.log 2>&1 &
           PF_PID=$!
 
-          # 2. Asegurar que al finalizar el step (con éxito o error) se mate el proceso port-forward
           cleanup() {
             echo "Deteniendo port-forward (PID: $PF_PID)..."
             kill $PF_PID 2>/dev/null || true
           }
           trap cleanup EXIT
 
-          # 3. Esperar a que el puerto 3001 esté listo para responder (hasta 30 segundos)
+          # 2. Esperar a que el backend responda
           echo "Esperando que el backend responda en http://localhost:3001/health..."
           for i in {1..30}; do
             if curl -s -o /dev/null http://localhost:3001/health; then
@@ -299,6 +417,6 @@ jobs:
             sleep 1
           done
 
-          # 4. Dar permisos de ejecución y correr el script de pruebas
+          # 3. Correr pruebas
           chmod +x app/backend/test.sh
           ./app/backend/test.sh
