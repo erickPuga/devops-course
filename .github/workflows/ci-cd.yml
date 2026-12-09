@@ -36,6 +36,7 @@ jobs:
               - 'k8s/**'
             workflows:
               - '.github/workflows/**'
+              - '.github/actions/**'
 
   # ==========================================
   # JOB 1A: VALIDAR CÓDIGO BACKEND (Lint + Test)
@@ -44,41 +45,25 @@ jobs:
     name: Validar Backend
     runs-on: ubuntu-latest
     needs: changes
-    # Solo se ejecuta si hay cambios en el backend o si fue disparado manualmente
     if: needs.changes.outputs.backend == 'true' || github.event_name == 'workflow_dispatch'
-    
     steps:
-      # Paso 1: Descargar el código del repo
       - name: Checkout código
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      
-      # Paso 2: Configurar Node.js
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+
+      - name: Setup Node.js e instalar dependencias
+        uses: ./.github/actions/setup-node-env
         with:
-          node-version: '20'
-          cache: 'npm'
-          cache-dependency-path: 'app/backend/package-lock.json'
-      
-      # Paso 3: Instalar dependencias
-      - name: Instalar dependencias
-        run: |
-          cd app/backend
-          npm ci
-      
-      # Paso 4: ESLint - Verificar código limpio
+          working_directory: app/backend
+
       - name: Lint (ESLint)
-        run: |
-          cd app/backend
-          npm run lint
-      
-      # Paso 5: Jest - Ejecutar tests
+        working-directory: app/backend
+        run: npm run lint
+
       - name: Tests (Jest)
-        run: |
-          cd app/backend
-          npm run test
+        working-directory: app/backend
+        run: npm run test
 
   # ==========================================
   # JOB 1B: VALIDAR CÓDIGO FRONTEND (Build & Typecheck)
@@ -87,36 +72,22 @@ jobs:
     name: Validar Frontend
     runs-on: ubuntu-latest
     needs: changes
-    # Solo se ejecuta si hay cambios en el frontend o si fue disparado manualmente
     if: needs.changes.outputs.frontend == 'true' || github.event_name == 'workflow_dispatch'
-
     steps:
       - name: Checkout código
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - name: Setup Node.js e instalar dependencias
+        uses: ./.github/actions/setup-node-env
         with:
-          node-version: '20'
-          cache: 'npm'
-          cache-dependency-path: 'app/frontend/package.json'
-
-      - name: Instalar dependencias
-        run: |
-          cd app/frontend
-          if [ -f package-lock.json ]; then
-            npm ci
-          else
-            npm install
-          fi
+          working_directory: app/frontend
 
       - name: Validar compilación y tipos (tsc & vite build)
-        run: |
-          cd app/frontend
-          npm run build
-  
+        working-directory: app/frontend
+        run: npm run build
+
   # ==========================================
   # JOB 2A: CONSTRUIR Y PUSHEAR IMAGEN BACKEND
   # ==========================================
@@ -125,85 +96,33 @@ jobs:
     runs-on: ubuntu-latest
     environment: dev
     needs: [changes, validate-backend]
-    # Solo corre si validate-backend pasó exitosamente y hubo cambios en backend (o manual)
     if: |
       (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') &&
       (needs.changes.outputs.backend == 'true' || github.event_name == 'workflow_dispatch')
 
     outputs:
-      version: ${{ steps.version.outputs.version }}
+      version: ${{ steps.build.outputs.version }}
       image_name: ${{ vars.DOCKER_HUB_USERNAME }}/recipe-backend
 
     permissions:
       contents: read
       security-events: write
       packages: write
-    
+
     steps:
       - name: Checkout código
         uses: actions/checkout@v4
-      
-      - name: Login a Docker Hub
-        uses: docker/login-action@v3
-        with:
-          username: ${{ vars.DOCKER_HUB_USERNAME }}
-          password: ${{ secrets.DOCKER_HUB_TOKEN }}
-      
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-      
-      - name: Get version
-        id: version
-        run: |
-          VERSION=$(cat app/backend/package.json | grep '"version"' | head -1 | awk -F: '{ print $2 }' | sed 's/[",]//g' | xargs)
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
-          echo "image_tag=recipe-backend:v${VERSION}" >> $GITHUB_OUTPUT
-      
-      - name: Build Docker image
-        uses: docker/build-push-action@v5
+
+      - name: Build, Scan & Push Backend
+        id: build
+        uses: ./.github/actions/build-push-scan
         with:
           context: ./app/backend
-          dockerfile: ./Dockerfile
-          push: false
-          tags: ${{ steps.version.outputs.image_tag }}
-          outputs: type=docker,dest=/tmp/backend-image.tar
-      
-      - name: Scan image with Trivy
-        uses: aquasecurity/trivy-action@master
-        with:
-          input: '/tmp/backend-image.tar'
-          format: 'sarif'
-          output: 'trivy-backend-results.sarif'
-          severity: 'CRITICAL,HIGH'
-      
-      - name: Upload Trivy results to GitHub Security
-        uses: github/codeql-action/upload-sarif@v3
-        if: always()
-        with:
-          sarif_file: 'trivy-backend-results.sarif'
-      
-      - name: Check Trivy results
-        run: |
-          if grep -q '"ruleId": "CRITICAL' trivy-backend-results.sarif; then
-            echo "❌ CRITICAL vulnerabilities encontradas en Backend!"
-            exit 1
-          fi
-      
-      - name: Push Docker image
-        uses: docker/build-push-action@v5
-        with:
-          context: ./app/backend
-          dockerfile: ./Dockerfile
-          push: true
-          tags: |
-            ${{ vars.DOCKER_HUB_USERNAME }}/recipe-backend:v${{ steps.version.outputs.version }}
-            ${{ vars.DOCKER_HUB_USERNAME }}/recipe-backend:latest
-      
-      - name: Success notification
-        if: success()
-        run: |
-          echo "✅ Backend compilado y pusheado exitosamente!"
-          echo "📦 Imagen: ${{ vars.DOCKER_HUB_USERNAME }}/recipe-backend:v${{ steps.version.outputs.version }}"
+          image_name: recipe-backend
+          version_file: app/backend/package.json
+          docker_user: ${{ vars.DOCKER_HUB_USERNAME }}
+          docker_token: ${{ secrets.DOCKER_HUB_TOKEN }}
+          component_name: backend
 
   # ==========================================
   # JOB 2B: CONSTRUIR Y PUSHEAR IMAGEN FRONTEND
@@ -213,13 +132,12 @@ jobs:
     runs-on: ubuntu-latest
     environment: dev
     needs: [changes, validate-frontend]
-    # Solo corre si validate-frontend pasó exitosamente y hubo cambios en frontend (o manual)
     if: |
       (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') &&
       (needs.changes.outputs.frontend == 'true' || github.event_name == 'workflow_dispatch')
 
     outputs:
-      version: ${{ steps.version.outputs.version }}
+      version: ${{ steps.build.outputs.version }}
       image_name: ${{ vars.DOCKER_HUB_USERNAME }}/recipe-frontend
 
     permissions:
@@ -231,67 +149,16 @@ jobs:
       - name: Checkout código
         uses: actions/checkout@v4
 
-      - name: Login a Docker Hub
-        uses: docker/login-action@v3
-        with:
-          username: ${{ vars.DOCKER_HUB_USERNAME }}
-          password: ${{ secrets.DOCKER_HUB_TOKEN }}
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Get version
-        id: version
-        run: |
-          VERSION=$(cat app/frontend/package.json | grep '"version"' | head -1 | awk -F: '{ print $2 }' | sed 's/[",]//g' | xargs)
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
-          echo "image_tag=recipe-frontend:v${VERSION}" >> $GITHUB_OUTPUT
-
-      - name: Build Docker image
-        uses: docker/build-push-action@v5
+      - name: Build, Scan & Push Frontend
+        id: build
+        uses: ./.github/actions/build-push-scan
         with:
           context: ./app/frontend
-          dockerfile: ./Dockerfile
-          push: false
-          tags: ${{ steps.version.outputs.image_tag }}
-          outputs: type=docker,dest=/tmp/frontend-image.tar
-
-      - name: Scan image with Trivy
-        uses: aquasecurity/trivy-action@master
-        with:
-          input: '/tmp/frontend-image.tar'
-          format: 'sarif'
-          output: 'trivy-frontend-results.sarif'
-          severity: 'CRITICAL,HIGH'
-
-      - name: Upload Trivy results to GitHub Security
-        uses: github/codeql-action/upload-sarif@v3
-        if: always()
-        with:
-          sarif_file: 'trivy-frontend-results.sarif'
-
-      - name: Check Trivy results
-        run: |
-          if grep -q '"ruleId": "CRITICAL' trivy-frontend-results.sarif; then
-            echo "❌ CRITICAL vulnerabilities encontradas en Frontend!"
-            exit 1
-          fi
-
-      - name: Push Docker image
-        uses: docker/build-push-action@v5
-        with:
-          context: ./app/frontend
-          dockerfile: ./Dockerfile
-          push: true
-          tags: |
-            ${{ vars.DOCKER_HUB_USERNAME }}/recipe-frontend:v${{ steps.version.outputs.version }}
-            ${{ vars.DOCKER_HUB_USERNAME }}/recipe-frontend:latest
-
-      - name: Success notification
-        if: success()
-        run: |
-          echo "✅ Frontend compilado y pusheado exitosamente!"
-          echo "📦 Imagen: ${{ vars.DOCKER_HUB_USERNAME }}/recipe-frontend:v${{ steps.version.outputs.version }}"
+          image_name: recipe-frontend
+          version_file: app/frontend/package.json
+          docker_user: ${{ vars.DOCKER_HUB_USERNAME }}
+          docker_token: ${{ secrets.DOCKER_HUB_TOKEN }}
+          component_name: frontend
 
   # ==========================================
   # JOB 3: DEPLOY A KIND (Usando Self-Hosted Runner)

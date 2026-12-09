@@ -1,0 +1,33 @@
+name: 'Setup Node.js Environment'
+description: 'Configura Node.js con caché de npm e instala dependencias (npm ci o npm install)'
+
+inputs:
+  node_version:
+    description: 'Versión de Node.js a instalar'
+    required: false
+    default: '20'
+  working_directory:
+    description: 'Directorio del proyecto Node.js (ej. app/backend)'
+    required: true
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: ${{ inputs.node_version }}
+        cache: 'npm'
+        cache-dependency-path: ${{ inputs.working_directory }}/package*.json
+
+    - name: Instalar dependencias
+      shell: bash
+      working-directory: ${{ inputs.working_directory }}
+      run: |
+        if [ -f package-lock.json ]; then
+          echo "📦 Instalando con npm ci..."
+          npm ci
+        else
+          echo "📦 No hay package-lock.json, instalando con npm install..."
+          npm install
+        fi
