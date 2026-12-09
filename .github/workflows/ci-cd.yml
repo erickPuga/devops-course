@@ -356,18 +356,29 @@ jobs:
           echo "📦 Frontend: $FRONTEND_TAG"
 
       - name: Pull Latest Images & Load into Kind
+        id: load-images
         run: |
           # Pull & Load Backend
           BACKEND_TAG="${{ steps.image-info.outputs.backend_tag }}"
           echo "Pulling backend image: $BACKEND_TAG"
-          docker pull $BACKEND_TAG || true
-          kind load docker-image $BACKEND_TAG --name erick-dev-k8s || true
+          if docker pull "$BACKEND_TAG"; then
+            kind load docker-image "$BACKEND_TAG" --name erick-dev-k8s
+            echo "backend_loaded=true" >> $GITHUB_OUTPUT
+          else
+            echo "⚠️ No se pudo descargar $BACKEND_TAG de Docker Hub"
+            echo "backend_loaded=false" >> $GITHUB_OUTPUT
+          fi
 
           # Pull & Load Frontend
           FRONTEND_TAG="${{ steps.image-info.outputs.frontend_tag }}"
           echo "Pulling frontend image: $FRONTEND_TAG"
-          docker pull $FRONTEND_TAG || true
-          kind load docker-image $FRONTEND_TAG --name erick-dev-k8s || true
+          if docker pull "$FRONTEND_TAG"; then
+            kind load docker-image "$FRONTEND_TAG" --name erick-dev-k8s
+            echo "frontend_loaded=true" >> $GITHUB_OUTPUT
+          else
+            echo "⚠️ No se pudo descargar $FRONTEND_TAG de Docker Hub (¿aún no se ha pusheado?)"
+            echo "frontend_loaded=false" >> $GITHUB_OUTPUT
+          fi
 
       - name: Create Kubernetes Secret from GitHub Secrets
         run: |
@@ -382,41 +393,58 @@ jobs:
       - name: Apply Kubernetes Manifests & Rollout
         run: |
           kubectl cluster-info
+          echo "Aplicando manifiestos de k8s/ (backend, frontend e ingress)..."
           kubectl apply -f k8s/
-          
+
           # Actualizar Backend
-          kubectl set image deployment/recipe-backend-deployment backend=${{ steps.image-info.outputs.backend_tag }}
-          kubectl rollout status deployment/recipe-backend-deployment
-
-          # Actualizar Frontend (si el deployment existe en el clúster)
-          if kubectl get deployment recipe-frontend-deployment >/dev/null 2>&1; then
-            kubectl set image deployment/recipe-frontend-deployment frontend=${{ steps.image-info.outputs.frontend_tag }}
-            kubectl rollout status deployment/recipe-frontend-deployment
+          if [ "${{ steps.load-images.outputs.backend_loaded }}" == "true" ]; then
+            kubectl set image deployment/recipe-backend-deployment backend=${{ steps.image-info.outputs.backend_tag }}
           fi
+          kubectl rollout status deployment/recipe-backend-deployment --timeout=120s
 
-      - name: Run E2E Integration Tests with Port-Forward
+          # Actualizar Frontend
+          if [ "${{ steps.load-images.outputs.frontend_loaded }}" == "true" ]; then
+            kubectl set image deployment/recipe-frontend-deployment frontend=${{ steps.image-info.outputs.frontend_tag }}
+          fi
+          kubectl rollout status deployment/recipe-frontend-deployment --timeout=120s
+
+          echo "📊 Estado actual del clúster:"
+          kubectl get pods,svc,ingress
+
+      - name: Run E2E Integration Tests via Ingress
         run: |
-          # 1. Iniciar port-forward en segundo plano hacia el backend
-          echo "Iniciando port-forward a service/recipe-backend-service (3001:3001)..."
-          kubectl port-forward service/recipe-backend-service 3001:3001 > /tmp/port-forward.log 2>&1 &
-          PF_PID=$!
-
-          cleanup() {
-            echo "Deteniendo port-forward (PID: $PF_PID)..."
-            kill $PF_PID 2>/dev/null || true
-          }
-          trap cleanup EXIT
-
-          # 2. Esperar a que el backend responda
-          echo "Esperando que el backend responda en http://localhost:3001/health..."
+          # 1. Esperar a que el backend responda a través del Ingress (/health)
+          echo "Esperando que el backend responda en http://localhost/health..."
+          BACKEND_READY=false
           for i in {1..30}; do
-            if curl -s -o /dev/null http://localhost:3001/health; then
-              echo "✅ Backend respondiendo correctamente!"
+            if curl -sf -o /dev/null http://localhost/health; then
+              echo "✅ Backend respondiendo correctamente vía Ingress!"
+              BACKEND_READY=true
               break
             fi
             sleep 1
           done
+          if [ "$BACKEND_READY" != "true" ]; then
+            echo "❌ Backend no respondió a tiempo en http://localhost/health"
+            exit 1
+          fi
 
-          # 3. Correr pruebas
+          # 2. Esperar a que el frontend responda a través del Ingress (/)
+          echo "Esperando que el frontend responda en http://localhost/..."
+          FRONTEND_READY=false
+          for i in {1..30}; do
+            if curl -sf -o /dev/null http://localhost/; then
+              echo "✅ Frontend respondiendo correctamente vía Ingress!"
+              FRONTEND_READY=true
+              break
+            fi
+            sleep 1
+          done
+          if [ "$FRONTEND_READY" != "true" ]; then
+            echo "❌ Frontend no respondió a tiempo en http://localhost/"
+            exit 1
+          fi
+
+          # 3. Correr pruebas E2E del backend contra el Ingress
           chmod +x app/backend/test.sh
-          ./app/backend/test.sh
+          BASE_URL="http://localhost" ./app/backend/test.sh

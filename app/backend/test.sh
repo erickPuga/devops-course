@@ -6,7 +6,7 @@ RED='\033[0;31m'
 BLUE='\033[0;34m'
 NC='\033[0m' # No Color
 
-BASE_URL="http://localhost:3001"
+BASE_URL="${BASE_URL:-http://localhost:3001}"
 EMAIL="test3@example.com"
 PASSWORD="password123"
 NEW_PASSWORD="newpassword456"
